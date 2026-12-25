@@ -152,6 +152,32 @@ _UPGRADABLE_ARCHITECTURES = frozenset(
     {"esp01", "esp02", "esp32", "esp8266", "esp32-c3", "esp32-s2", "esp32-s3"}
 )
 
+# ESP8266 builds natively decompress gzipped (.bin.gz) uploads on the device.
+_ESP8266_ARCHITECTURES = frozenset({"esp01", "esp02", "esp8266"})
+
+
+def _is_esp02(info: Info) -> bool:
+    """Return whether the device runs a 2 MB ESP8266 (ESP02) build."""
+    return info.architecture == "esp02" or (
+        info.architecture in _ESP8266_ARCHITECTURES
+        and info.release is not None
+        and info.release.upper().startswith("ESP02")
+    )
+
+
+def _firmware_candidates(info: Info, version: str) -> tuple[str, ...]:
+    """Return firmware filenames for a device, most preferred first.
+
+    ESP8266 devices natively decompress .bin.gz uploads on the device, which
+    2 MB (ESP02) boards need so the OTA image fits in flash
+    (https://github.com/wled/WLED/issues/3257). Prefer .bin.gz when a release
+    publishes it, and fall back to .bin otherwise.
+    """
+    plain = _firmware_file_name(info, version, gzip=False)
+    if info.architecture in _ESP8266_ARCHITECTURES:
+        return (f"{plain}.gz", plain)
+    return (plain,)
+
 
 def _match_firmware_asset(
     assets: Mapping[str, Any], info: Info, version: str
@@ -162,16 +188,21 @@ def _match_firmware_asset(
     don't always prefix them with the brand the device reports, so without
     an exact match, the one file matching version and release will do.
     """
-    expected = _firmware_file_name(info, version)
-    if expected in assets:
-        return expected
+    candidates = _firmware_candidates(info, version)
+    for candidate in candidates:
+        if candidate in assets:
+            return candidate
 
     if info.release is None:
         return None
 
-    suffix = expected.removeprefix(info.brand)
-    matches = [name for name in assets if name.endswith(suffix)]
-    return matches[0] if len(matches) == 1 else None
+    for candidate in candidates:
+        suffix = candidate.removeprefix(info.brand)
+        matches = [name for name in assets if name.endswith(suffix)]
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+
+    return None
 
 
 def _built_without_ota(info: Info) -> bool:
@@ -209,16 +240,19 @@ def _firmware_repo(requested: str | None, info: Info) -> str:
     return repo
 
 
-def _firmware_file_name(info: Info, version: str | AwesomeVersion) -> str:
+def _firmware_file_name(
+    info: Info, version: str | AwesomeVersion, *, gzip: bool | None = None
+) -> str:
     """Return the name of the firmware file for a device and version."""
     # Determine if this is a 2M ESP8266 board.
     # See issue `https://github.com/wled/WLED/issues/3257`
-    gzip = ".gz" if info.architecture == "esp02" else ""
+    use_gzip = _is_esp02(info) if gzip is None else gzip
+    extension = ".bin.gz" if use_gzip else ".bin"
 
     # If the device reports its release name, use it to build the
     # correct firmware filename. Otherwise fall back to architecture.
     if info.release is not None:
-        return f"{info.brand}_{version}_{info.release}.bin{gzip}"
+        return f"{info.brand}_{version}_{info.release}{extension}"
 
     # Determine if this is an Ethernet board
     ethernet = ""
@@ -232,7 +266,7 @@ def _firmware_file_name(info: Info, version: str | AwesomeVersion) -> str:
         ethernet = "_Ethernet"
 
     architecture = info.architecture.upper()
-    return f"WLED_{version}_{architecture}{ethernet}.bin{gzip}"
+    return f"WLED_{version}_{architecture}{ethernet}{extension}"
 
 
 # A release version as WLED tags them (without the "v"), like 0.15.0 or
