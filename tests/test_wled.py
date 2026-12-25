@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import json
 import re
@@ -3131,12 +3132,45 @@ async def test_upgrade_finds_fork_asset_by_release_name(
             [{"name": "A_16.0.1_ESP32.bin"}, {"name": "B_16.0.1_ESP32.bin"}],
             False,
         ),
+        # ESP02 device with only a .bin.gz asset in the release.
+        (
+            {"arch": "esp8266", "fs": {"t": 512, "u": 10}, "release": "ESP02"},
+            [{"name": "WLED_16.0.1_ESP02.bin.gz"}],
+            True,
+        ),
+        # ESP02 device with both .bin and .bin.gz assets in the release.
+        (
+            {"arch": "esp8266", "fs": {"t": 512, "u": 10}, "release": "ESP02"},
+            [
+                {"name": "WLED_16.0.1_ESP02.bin"},
+                {"name": "WLED_16.0.1_ESP02.bin.gz"},
+            ],
+            True,
+        ),
+        # ESP02 device with only an uncompressed .bin asset in the release.
+        (
+            {"arch": "esp8266", "fs": {"t": 512, "u": 10}, "release": "ESP02"},
+            [{"name": "WLED_16.0.1_ESP02.bin"}],
+            True,
+        ),
+        # ESP02 release on a 256 KB filesystem (arch detected as esp01).
+        (
+            {"arch": "esp8266", "fs": {"t": 256, "u": 10}, "release": "ESP02"},
+            [{"name": "WLED_16.0.1_ESP02.bin.gz"}],
+            True,
+        ),
+        # ESP32 device must not treat a .bin.gz asset as available.
+        (
+            {},
+            [{"name": "WLED_16.0.1_ESP32.bin.gz"}],
+            False,
+        ),
     ],
 )
 async def test_firmware_available(
     responses: aioresponses,
     wled: WLED,
-    info: dict[str, str],
+    info: dict[str, Any],
     assets: list[dict[str, Any]],
     *,
     expected: bool,
@@ -3431,6 +3465,26 @@ async def test_upgrade_ethernet_board(responses: aioresponses, wled: WLED) -> No
     await wled.upgrade(version="0.15.0")
 
 
+async def _read_multipart_upload(responses: aioresponses) -> bytes:
+    """Serialize and return the multipart body posted to /update."""
+    assert responses.requests
+    requests = responses.requests.get(("POST", URL("http://example.com/update")))
+    assert requests
+    form = requests[-1].kwargs["data"]
+    assert isinstance(form, aiohttp.FormData)
+
+    class _BufferWriter:
+        def __init__(self) -> None:
+            self.data = bytearray()
+
+        async def write(self, chunk: bytes) -> None:
+            self.data.extend(chunk)
+
+    writer = _BufferWriter()
+    await form().write(writer)
+    return bytes(writer.data)
+
+
 async def test_upgrade_esp02_gzip(responses: aioresponses, wled: WLED) -> None:
     """Test upgrade for esp02 (2M ESP8266) includes .gz suffix."""
     wled_data = load_fixture_json("wled")
@@ -3452,6 +3506,238 @@ async def test_upgrade_esp02_gzip(responses: aioresponses, wled: WLED) -> None:
         content_type="text/html",
     )
     await wled.upgrade(version="0.15.0")
+
+
+@pytest.mark.parametrize(
+    ("fs_total", "release", "expected_name"),
+    [
+        pytest.param(512, "ESP02", "WLED_0.15.0_ESP02.bin.gz", id="esp02-512k"),
+        pytest.param(256, "ESP02", "WLED_0.15.0_ESP02.bin.gz", id="esp02-256k"),
+        pytest.param(
+            1024, "ESP02_160", "WLED_0.15.0_ESP02_160.bin.gz", id="esp02-160-release"
+        ),
+        pytest.param(512, None, "WLED_0.15.0_ESP02.bin.gz", id="esp02-no-release"),
+    ],
+)
+async def test_upgrade_esp02_prefers_gzip_and_verifies_digest(
+    responses: aioresponses,
+    wled: WLED,
+    fs_total: int,
+    release: str | None,
+    expected_name: str,
+) -> None:
+    """Test ESP02 prefers .bin.gz, checks its SHA-256, and uploads raw bytes."""
+    plain_bytes = b"uncompressed esp02 firmware image"
+    gzip_bytes = gzip.compress(plain_bytes)
+    plain_sha = hashlib.sha256(plain_bytes).hexdigest()
+    gzip_sha = hashlib.sha256(gzip_bytes).hexdigest()
+    plain_name = expected_name.removesuffix(".gz")
+
+    wled_data = load_fixture_json("wled")
+    wled_data["info"]["arch"] = "esp8266"
+    wled_data["info"]["ver"] = "0.14.0"
+    wled_data["info"]["fs"]["t"] = fs_total
+    if release is not None:
+        wled_data["info"]["release"] = release
+    mock_json_and_presets(responses, wled_data)
+    await wled.update()
+
+    mock_release(
+        responses,
+        [
+            {"name": plain_name, "digest": f"sha256:{plain_sha}"},
+            {"name": expected_name, "digest": f"sha256:{gzip_sha}"},
+        ],
+    )
+    gzip_url = f"https://github.com/wled/WLED/releases/download/v0.15.0/{expected_name}"
+    plain_url = f"https://github.com/wled/WLED/releases/download/v0.15.0/{plain_name}"
+    responses.get(gzip_url, status=200, body=gzip_bytes)
+    responses.post(
+        "http://example.com/update",
+        status=200,
+        body=UPDATE_SUCCESSFUL_PAGE,
+        content_type="text/html",
+    )
+
+    await wled.upgrade(version="0.15.0")
+
+    assert downloaded(responses, gzip_url)
+    assert not downloaded(responses, plain_url)
+    upload_body = await _read_multipart_upload(responses)
+    assert f'filename="{expected_name}"'.encode() in upload_body
+    assert gzip_bytes in upload_body
+    assert plain_bytes not in upload_body
+
+
+async def test_upgrade_esp02_rejects_gzip_digest_mismatch(
+    responses: aioresponses, wled: WLED
+) -> None:
+    """Test ESP02 upgrade refuses a .bin.gz asset whose SHA-256 does not match."""
+    gzip_bytes = gzip.compress(b"esp02 firmware")
+    wled_data = load_fixture_json("wled")
+    wled_data["info"].update({"arch": "esp8266", "ver": "0.14.0", "release": "ESP02"})
+    wled_data["info"]["fs"]["t"] = 512
+    mock_json_and_presets(responses, wled_data)
+    await wled.update()
+
+    mock_release(
+        responses,
+        [
+            {
+                "name": "WLED_0.15.0_ESP02.bin",
+                "digest": f"sha256:{hashlib.sha256(gzip_bytes).hexdigest()}",
+            },
+            {
+                "name": "WLED_0.15.0_ESP02.bin.gz",
+                "digest": f"sha256:{'0' * 64}",
+            },
+        ],
+    )
+    responses.get(
+        "https://github.com/wled/WLED/releases/download/v0.15.0/WLED_0.15.0_ESP02.bin.gz",
+        status=200,
+        body=gzip_bytes,
+    )
+
+    with pytest.raises(WLEDUpgradeError, match="does not match the digest"):
+        await wled.upgrade(version="0.15.0")
+
+    assert responses.requests
+    assert ("POST", URL("http://example.com/update")) not in responses.requests
+
+
+@pytest.mark.parametrize("release", ["ESP02", None], ids=["with-release", "no-release"])
+async def test_upgrade_esp02_falls_back_to_bin_when_gzip_absent(
+    responses: aioresponses, wled: WLED, release: str | None
+) -> None:
+    """Test ESP02 upgrade falls back to .bin when no .bin.gz asset exists."""
+    wled_data = load_fixture_json("wled")
+    wled_data["info"]["arch"] = "esp8266"
+    wled_data["info"]["ver"] = "0.14.0"
+    wled_data["info"]["fs"]["t"] = 512
+    if release is not None:
+        wled_data["info"]["release"] = release
+    mock_json_and_presets(responses, wled_data)
+    await wled.update()
+
+    mock_release(
+        responses,
+        [{"name": "WLED_0.15.0_ESP02.bin", "digest": f"sha256:{FIRMWARE_SHA256}"}],
+    )
+    mock_download_and_upload(responses, "WLED_0.15.0_ESP02.bin")
+
+    await wled.upgrade(version="0.15.0")
+
+    assert downloaded(
+        responses,
+        "https://github.com/wled/WLED/releases/download/v0.15.0/WLED_0.15.0_ESP02.bin",
+    )
+    upload_body = await _read_multipart_upload(responses)
+    assert b'filename="WLED_0.15.0_ESP02.bin"' in upload_body
+    assert FIRMWARE in upload_body
+
+
+@pytest.mark.parametrize(
+    ("assets", "expected_name"),
+    [
+        pytest.param(
+            [
+                {"name": "WLED_0.15.0_ESP02.bin"},
+                {"name": "WLED_0.15.0_ESP02.bin.gz"},
+            ],
+            "WLED_0.15.0_ESP02.bin.gz",
+            id="fork-prefers-gzip",
+        ),
+        pytest.param(
+            [{"name": "WLED_0.15.0_ESP02.bin"}],
+            "WLED_0.15.0_ESP02.bin",
+            id="fork-falls-back-to-bin",
+        ),
+    ],
+)
+async def test_upgrade_esp02_fork_asset_selection(
+    responses: aioresponses,
+    wled: WLED,
+    assets: list[dict[str, Any]],
+    expected_name: str,
+) -> None:
+    """Test ESP02 fork prefers .bin.gz and falls back to .bin by release suffix."""
+    wled_data = load_fixture_json("wled")
+    wled_data["info"].update(
+        {
+            "arch": "esp8266",
+            "ver": "0.14.0",
+            "brand": "Custom",
+            "release": "ESP02",
+        }
+    )
+    wled_data["info"]["fs"]["t"] = 512
+    mock_json_and_presets(responses, wled_data)
+    await wled.update()
+
+    mock_release(responses, assets)
+    mock_download_and_upload(responses, expected_name)
+
+    await wled.upgrade(version="0.15.0")
+
+    assert downloaded(
+        responses,
+        f"https://github.com/wled/WLED/releases/download/v0.15.0/{expected_name}",
+    )
+
+
+async def test_upgrade_esp32_ignores_gzip_asset(
+    responses: aioresponses, wled: WLED
+) -> None:
+    """Test ESP32 still selects .bin even when a .bin.gz asset exists."""
+    await prepare_wled_for_upgrade(responses, wled, arch="esp32")
+    mock_release(
+        responses,
+        [
+            {"name": "WLED_0.15.0_ESP32.bin", "digest": f"sha256:{FIRMWARE_SHA256}"},
+            {"name": "WLED_0.15.0_ESP32.bin.gz", "digest": f"sha256:{'0' * 64}"},
+        ],
+    )
+    mock_download_and_upload(responses, "WLED_0.15.0_ESP32.bin")
+
+    await wled.upgrade(version="0.15.0")
+
+    assert downloaded(
+        responses,
+        "https://github.com/wled/WLED/releases/download/v0.15.0/WLED_0.15.0_ESP32.bin",
+    )
+    assert not downloaded(
+        responses,
+        "https://github.com/wled/WLED/releases/download/v0.15.0/WLED_0.15.0_ESP32.bin.gz",
+    )
+    upload_body = await _read_multipart_upload(responses)
+    assert b'filename="WLED_0.15.0_ESP32.bin"' in upload_body
+
+
+async def test_upgrade_esp8266_falls_back_to_bin_without_release_metadata(
+    responses: aioresponses, wled: WLED
+) -> None:
+    """Test 4 MB ESP8266 falls back to .bin when GitHub release metadata fails."""
+    wled_data = load_fixture_json("wled")
+    wled_data["info"].update({"arch": "esp8266", "ver": "0.14.0", "release": "ESP8266"})
+    wled_data["info"]["fs"]["t"] = 1024
+    mock_json_and_presets(responses, wled_data)
+    await wled.update()
+
+    responses.get(
+        "https://api.github.com/repos/wled/WLED/releases/tags/v0.15.0",
+        status=403,
+        body='{"message": "API rate limit exceeded"}',
+        content_type="application/json",
+    )
+    mock_download_and_upload(responses, "WLED_0.15.0_ESP8266.bin")
+
+    await wled.upgrade(version="0.15.0")
+
+    assert downloaded(
+        responses,
+        "https://github.com/wled/WLED/releases/download/v0.15.0/WLED_0.15.0_ESP8266.bin",
+    )
 
 
 async def test_upgrade_404(responses: aioresponses, wled: WLED) -> None:
